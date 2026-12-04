@@ -7,6 +7,9 @@ own their storage; the runner retains its normal asynchronous output snapshot.
 No request dictionary holds a view into a mutable slot or CUDA graph buffer.
 """
 
+import atexit
+import os
+
 import numpy as np
 import torch
 import vllm.v1.worker.gpu.buffer_utils as buffer_utils
@@ -190,6 +193,39 @@ class MossLocalModelState(OmniModelState):
         self._eager_host = [False] * capacity
         self._first_mtp_slots = set()
         self._mtp_dispatcher = None
+        # MTP dispatch counters for the seed/graph-path benchmark. Off unless
+        # VLLM_OMNI_MTP_STATS=1; neutral (do not affect the can_graph decision)
+        # so they do not perturb the measurement.
+        self._mtp_graph_calls = 0
+        self._mtp_eager_calls = 0
+        self._mtp_graph_rows = 0
+        self._mtp_eager_rows = 0
+        if os.environ.get("VLLM_OMNI_MTP_STATS") == "1":
+            atexit.register(self._log_mtp_dispatch_stats)
+
+    def _record_mtp_dispatch(self, can_graph: bool, bsz: int) -> None:
+        if os.environ.get("VLLM_OMNI_MTP_STATS") != "1":
+            return
+        if can_graph:
+            self._mtp_graph_calls += 1
+            self._mtp_graph_rows += bsz
+        else:
+            self._mtp_eager_calls += 1
+            self._mtp_eager_rows += bsz
+        if (self._mtp_graph_calls + self._mtp_eager_calls) % 50 == 0:
+            self._log_mtp_dispatch_stats()
+
+    def _log_mtp_dispatch_stats(self) -> None:
+        if os.environ.get("VLLM_OMNI_MTP_STATS") != "1":
+            return
+        logger.info(
+            "MOSS-Local MTP dispatch stats: graph_replays=%d eager_calls=%d "
+            "graph_rows=%d eager_rows=%d",
+            self._mtp_graph_calls,
+            self._mtp_eager_calls,
+            self._mtp_graph_rows,
+            self._mtp_eager_rows,
+        )
 
     def sample_determined_tokens(self, batch, sampler):
         """Skip full-vocabulary sampling only for unconstrained Local tokens.
@@ -531,6 +567,7 @@ class MossLocalModelState(OmniModelState):
             for req_id, buf in zip(req_ids, buffers, strict=True)
         ]
         can_graph = self._mtp_state._is_mtp_graph_runner() and not any(g is not None for g in generators)
+        self._record_mtp_dispatch(can_graph, bsz)
         desc = dispatcher(bsz) if can_graph and dispatcher is not None else None
         mode = getattr(desc, "cg_mode", CUDAGraphMode.FULL) if can_graph else CUDAGraphMode.NONE
         num_tokens = int(desc.num_tokens) if desc is not None else bsz
@@ -589,6 +626,7 @@ class MossLocalModelState(OmniModelState):
         ]
         dispatcher = self._mtp_dispatcher
         can_graph = self._mtp_state._is_mtp_graph_runner() and not any(g is not None for g in generators)
+        self._record_mtp_dispatch(can_graph, bsz)
         desc = dispatcher(bsz) if can_graph and dispatcher is not None else None
         mode = getattr(desc, "cg_mode", CUDAGraphMode.FULL) if can_graph else CUDAGraphMode.NONE
         num_tokens = int(desc.num_tokens) if desc is not None else bsz
