@@ -203,17 +203,21 @@ class MossLocalModelState(OmniModelState):
         if os.environ.get("VLLM_OMNI_MTP_STATS") == "1":
             atexit.register(self._log_mtp_dispatch_stats)
 
-    def _record_mtp_dispatch(self, can_graph: bool, bsz: int) -> None:
+    def _record_mtp_dispatch(self, mode: CUDAGraphMode, bsz: int) -> None:
+        # Count at actual execution, not eligibility: a graph-eligible call may
+        # receive a non-FULL descriptor (PIECEWISE/NONE), which is not a FULL
+        # graph replay. Log on every dispatch so the benchmark wrapper can take
+        # a fresh cumulative snapshot at each measured boundary (the last log
+        # line always reflects the exact current counters).
         if os.environ.get("VLLM_OMNI_MTP_STATS") != "1":
             return
-        if can_graph:
+        if mode == CUDAGraphMode.FULL:
             self._mtp_graph_calls += 1
             self._mtp_graph_rows += bsz
         else:
             self._mtp_eager_calls += 1
             self._mtp_eager_rows += bsz
-        if (self._mtp_graph_calls + self._mtp_eager_calls) % 50 == 0:
-            self._log_mtp_dispatch_stats()
+        self._log_mtp_dispatch_stats()
 
     def _log_mtp_dispatch_stats(self) -> None:
         if os.environ.get("VLLM_OMNI_MTP_STATS") != "1":
@@ -567,9 +571,9 @@ class MossLocalModelState(OmniModelState):
             for req_id, buf in zip(req_ids, buffers, strict=True)
         ]
         can_graph = self._mtp_state._is_mtp_graph_runner() and not any(g is not None for g in generators)
-        self._record_mtp_dispatch(can_graph, bsz)
         desc = dispatcher(bsz) if can_graph and dispatcher is not None else None
         mode = getattr(desc, "cg_mode", CUDAGraphMode.FULL) if can_graph else CUDAGraphMode.NONE
+        self._record_mtp_dispatch(mode, bsz)
         num_tokens = int(desc.num_tokens) if desc is not None else bsz
         with set_forward_context(
             None, self.vllm_config, num_tokens=num_tokens, cudagraph_runtime_mode=mode, batch_descriptor=desc
@@ -626,9 +630,9 @@ class MossLocalModelState(OmniModelState):
         ]
         dispatcher = self._mtp_dispatcher
         can_graph = self._mtp_state._is_mtp_graph_runner() and not any(g is not None for g in generators)
-        self._record_mtp_dispatch(can_graph, bsz)
         desc = dispatcher(bsz) if can_graph and dispatcher is not None else None
         mode = getattr(desc, "cg_mode", CUDAGraphMode.FULL) if can_graph else CUDAGraphMode.NONE
+        self._record_mtp_dispatch(mode, bsz)
         num_tokens = int(desc.num_tokens) if desc is not None else bsz
         with set_forward_context(
             None, self.vllm_config, num_tokens=num_tokens, cudagraph_runtime_mode=mode, batch_descriptor=desc
